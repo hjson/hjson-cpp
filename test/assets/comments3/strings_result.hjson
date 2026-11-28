@@ -44,7 +44,6 @@
   # multiline string
 
   multiline1:
-    
     '''
     first line
       indented line
@@ -52,7 +51,6 @@
     '''
 
   multiline2:
-    
     '''
     first line
       indented line
@@ -60,7 +58,6 @@
     '''
 
   multiline3:
-    
     '''
     first line
       indented line
