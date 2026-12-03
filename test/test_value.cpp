@@ -2214,4 +2214,28 @@ key2:)";
     same.erase("self");
     different.erase("self");
   }
+
+  {
+    const std::pair<const char*, const char*> errorTests[] = {
+      // The column of the first character on the first line is 1.
+      {"{:}", "Found ':' but no key name (for an empty key name use quotes) at line 1,2 >>> {:}"},
+      {"\n{:}", "Found ':' but no key name (for an empty key name use quotes) at line 2,2 >>> {:}"},
+      {"/* abc", "Unterminated block comment at line 1,1 >>> /* abc"},
+      // An unterminated block comment is reported for every kind of root value,
+      // also when the input could be read as a quoteless string.
+      {"3 /*", "Unterminated block comment at line 1,3 >>> 3 /*"},
+      {"a: 1 /* x", "Unterminated block comment at line 1,6 >>> a: 1 /* x"},
+      {"a: b\nc: 1 /*", "Unterminated block comment at line 2,6 >>> c: 1 /*"},
+      {"[1, 2 /*", "Unterminated block comment at line 1,7 >>> [1, 2 /*"},
+    };
+    for (const auto& test : errorTests) {
+      std::string what;
+      try {
+        Hjson::Unmarshal(test.first);
+      } catch (const Hjson::syntax_error& e) {
+        what = e.what();
+      }
+      assert(what == test.second);
+    }
+  }
 }

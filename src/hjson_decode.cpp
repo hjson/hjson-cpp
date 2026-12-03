@@ -55,6 +55,8 @@ public:
   DecoderOptions opt;
   std::vector<ParseState> vState;
   std::vector<DecodeParent> vParent;
+  // True if an unterminated block comment has been found.
+  bool unterminatedComment;
 };
 
 
@@ -125,22 +127,25 @@ static std::string _errAt(Parser *p, const std::string& message) {
   if (p->dataSize && p->indexNext <= p->dataSize) {
     size_t decoderIndex = std::max(static_cast<size_t>(1), std::min(p->dataSize,
       static_cast<size_t>(p->indexNext))) - 1;
-    size_t i = decoderIndex, col = 0, line = 1;
+    // The column of the first character on a line is 1.
+    size_t i = decoderIndex + 1, col = 0, line = 1;
 
-    for (; i > 0 && p->data[i] != '\n'; i--) {
+    for (; i > 0 && p->data[i - 1] != '\n'; i--) {
       col++;
     }
 
+    const size_t lineStart = i;
+
     for (; i > 0; i--) {
-      if (p->data[i] == '\n') {
+      if (p->data[i - 1] == '\n') {
         line++;
       }
     }
 
-    size_t samEnd = std::min((size_t)20, p->dataSize - (decoderIndex - col));
+    size_t samEnd = std::min((size_t)20, p->dataSize - lineStart);
 
     return message + " at line " + std::to_string(line) + "," +
-      std::to_string(col) + " >>> " + std::string((char*)p->data + decoderIndex - col, samEnd);
+      std::to_string(col) + " >>> " + std::string((char*)p->data + lineStart, samEnd);
   } else {
     return message;
   }
@@ -408,6 +413,25 @@ static std::string _readKeyname(Parser *p) {
 }
 
 
+// Skips a block comment. p->ch must be the '/' of "/*".
+static void _skipBlockComment(Parser *p) {
+  const int commentStart = p->indexNext;
+  _next(p);
+  _next(p);
+  while (p->ch > 0 && !(p->ch == '*' && _peek(p, 0) == '/')) {
+    _next(p);
+  }
+  if (p->ch == 0) {
+    p->unterminatedComment = true;
+    // Report the position where the comment starts.
+    p->indexNext = commentStart;
+    throw syntax_error(_errAt(p, "Unterminated block comment"));
+  }
+  _next(p);
+  _next(p);
+}
+
+
 static CommentInfo _white(Parser *p) {
   CommentInfo ci;
   ci.cmStart = p->indexNext - 1;
@@ -429,15 +453,7 @@ static CommentInfo _white(Parser *p) {
       if (p->opt.comments) {
         ci.hasComment = true;
       }
-      _next(p);
-      _next(p);
-      while (p->ch > 0 && !(p->ch == '*' && _peek(p, 0) == '/')) {
-        _next(p);
-      }
-      if (p->ch > 0) {
-        _next(p);
-        _next(p);
-      }
+      _skipBlockComment(p);
     } else {
       break;
     }
@@ -475,15 +491,7 @@ static CommentInfo _getCommentAfter(Parser *p) {
       if (p->opt.comments) {
         ci.hasComment = true;
       }
-      _next(p);
-      _next(p);
-      while (p->ch > 0 && !(p->ch == '*' && _peek(p, 0) == '/')) {
-        _next(p);
-      }
-      if (p->ch > 0) {
-        _next(p);
-        _next(p);
-      }
+      _skipBlockComment(p);
     } else {
       break;
     }
@@ -820,7 +828,10 @@ static Value _rootValue(Parser *p) {
       throw syntax_error(_errAt(p, "Syntax error, found trailing characters"));
     }
   } catch (const syntax_error& e1) {
-    if (p->withoutBraces) {
+    // An unterminated block comment is an error whatever the root value is.
+    // Reading the input again as a single value could otherwise take the
+    // comment as part of a quoteless string.
+    if (p->withoutBraces && !p->unterminatedComment) {
       // test if we are dealing with a single JSON value instead (true/false/null/num/"")
       _resetAt(p);
       p->vParent.clear();
@@ -832,6 +843,11 @@ static Value _rootValue(Parser *p) {
           throw syntax_error(_errAt(p, "Syntax error, found trailing characters"));
         }
       } catch (const syntax_error&) {
+        // The unterminated block comment is a better explanation than
+        // whatever went wrong when reading a root object without braces.
+        if (p->unterminatedComment) {
+          throw;
+        }
         throw e1;
       }
     } else {
@@ -910,7 +926,10 @@ Value Unmarshal(const char *data, size_t dataSize, const DecoderOptions& options
     0,
     ' ',
     false,
-    options
+    options,
+    {},
+    {},
+    false
   };
 
   if (parser.opt.whitespaceAsComments) {
