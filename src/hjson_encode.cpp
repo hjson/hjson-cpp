@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cctype>
 #include <unordered_set>
+#include <iterator>
 
 
 namespace Hjson {
@@ -33,10 +34,27 @@ public:
 };
 
 
+// Describes what is on the current output line (the output after the last
+// line feed), as far as _mlString() needs to know it.
+struct LineInfo {
+  // False if the content of the line is not known.
+  bool isKnown;
+  // If isKnown is true, the line consists of indentLevel times
+  // EncoderOptions::indentBy, followed by text.
+  int indentLevel;
+  std::string text;
+};
+
+
 struct Encoder {
   EncoderOptions opt;
   std::ostream *os;
   int indent;
+  // What is on the current line just before an array element, or just before
+  // the key of a map element. Set by _writeVectorElemBegin() and _objElem().
+  // For a map element the key and ":" come next. Then the comment_key of the
+  // element is written, right before the value.
+  LineInfo elemLine;
   std::vector<EncodeState> vState;
   std::vector<EncodeParent> vParent;
   // The vectors and maps in vParent, to find a tree that contains itself. A
@@ -398,6 +416,29 @@ static void _writeIndent(Encoder *e, int indent) {
 }
 
 
+// Updates the LineInfo after _writeIndent(e, indent) has been called.
+static void _setLineIndent(LineInfo *line, int indent) {
+  line->isKnown = true;
+  line->indentLevel = indent;
+  line->text.clear();
+}
+
+
+// Updates the LineInfo after str has been written.
+static void _addToLine(LineInfo *line, const std::string& str) {
+  size_t lf = str.rfind('\n');
+  if (lf == std::string::npos) {
+    if (line->isKnown) {
+      line->text += str;
+    }
+  } else {
+    line->isKnown = true;
+    line->indentLevel = 0;
+    line->text.assign(str, lf + 1, std::string::npos);
+  }
+}
+
+
 static int _fromUtf8(const unsigned char **ppC, size_t *pnS) {
   int nS, nRet;
   const unsigned char *pC = *ppC;
@@ -508,6 +549,9 @@ static void _quoteReplace(Encoder *e, const std::string& text) {
 }
 
 
+static void _quoteName(Encoder *e, const std::string& name);
+
+
 // wrap the string into the ''' (multiline) format
 static void _mlString(Encoder *e, const std::string& value) {
   size_t uIndexStart = 0;
@@ -527,17 +571,79 @@ static void _mlString(Encoder *e, const std::string& value) {
     *e->os << "'''";
     *e->os << value;
   } else {
-    _writeIndent(e, e->indent + 1);
+    // The opening quotes stay on the current line if a key comment was
+    // written right before them, or if the line only holds indentation (an
+    // array element). Otherwise, after a key, they go on a line of their own.
+    //
+    // The parser strips as many whitespace bytes from the start of each line
+    // as there are bytes before the opening quotes on their line, so that is
+    // how far each line must be indented.
+    const std::string keyComment = (e->opt.comments ?
+      e->vParent.back().pVal->get_comment_key() : std::string());
+    const size_t keyCommentLf = keyComment.rfind('\n');
+    std::string indent;
+    bool onCurrentLine = false;
+
+    if (keyCommentLf != std::string::npos) {
+      // The current line is the last line of the key comment.
+      indent = keyComment.substr(keyCommentLf + 1);
+      onCurrentLine = true;
+    } else if (e->vState.size() > 1 && e->elemLine.isKnown) {
+      const EncodeState parentState = e->vState[e->vState.size() - 2];
+      const bool isMapElem = (parentState == EncodeState::MapElemBegin);
+      // A map element without a key comment gets the quotes on a new line.
+      if (isMapElem ? !keyComment.empty() :
+        parentState == EncodeState::VectorElemBegin)
+      {
+        std::string text = e->elemLine.text;
+        if (isMapElem) {
+          // The key and ":" were written after elemLine.
+          const EncodeParent &parent = e->vParent[e->vParent.size() - 2];
+          std::ostringstream oss;
+          std::ostream *os = e->os;
+          e->os = &oss;
+          _quoteName(e, e->opt.preserveInsertionOrder ?
+            parent.pVal->key(parent.index - 1) : std::prev(parent.it)->first);
+          e->os = os;
+          text += oss.str();
+          text += ':';
+        }
+        text += keyComment;
+        onCurrentLine = (!keyComment.empty() ||
+          text.find_first_not_of(" \t") == std::string::npos);
+        if (onCurrentLine) {
+          for (int i = 0; i < e->elemLine.indentLevel; i++) {
+            indent += e->opt.indentBy;
+          }
+          indent += text;
+        }
+      }
+    }
+
+    if (onCurrentLine) {
+      // The line can also hold a key and the end of a comment, they are
+      // replaced by spaces (one per byte, since the parser counts bytes).
+      // Tabs are kept, so that indentation by tabs is still tabs.
+      for (char& ch : indent) {
+        if (ch != '\t') {
+          ch = ' ';
+        }
+      }
+    } else {
+      // A map element without a key comment (the current line holds the
+      // key), or an array element after something else than indentation.
+      _writeIndent(e, e->indent + 1);
+      for (int i = 0; i < e->indent + 1; i++) {
+        indent += e->opt.indentBy;
+      }
+    }
+
     *e->os << "'''";
 
     do {
-      auto indent = e->indent + 1;
-      if (lineBreakPos == uIndexStart) {
-        indent = 0;
-      }
-      _writeIndent(e, indent);
+      *e->os << e->opt.eol;
       if (lineBreakPos > uIndexStart) {
-        *e->os << value.substr(uIndexStart, lineBreakPos - uIndexStart);
+        *e->os << indent << value.substr(uIndexStart, lineBreakPos - uIndexStart);
       }
       uIndexStart = lineBreakPos + 1;
       lineBreakPos = value.find('\n', uIndexStart);
@@ -545,14 +651,13 @@ static void _mlString(Encoder *e, const std::string& value) {
 
     if (uIndexStart < value.length()) {
       // Append remaining text.
-      _writeIndent(e, e->indent + 1);
-      *e->os << value.substr(uIndexStart, value.length() - uIndexStart);
+      *e->os << e->opt.eol << indent << value.substr(uIndexStart, value.length() - uIndexStart);
     } else {
       // Trailing line feed.
-      _writeIndent(e, 0);
+      *e->os << e->opt.eol;
     }
 
-    _writeIndent(e, e->indent + 1);
+    *e->os << e->opt.eol << indent;
   }
 
   *e->os << "'''";
@@ -753,6 +858,10 @@ static void _writeVectorElemBegin(Encoder *e) {
     const Value &elem= value[ep.index];
     if (elem.defined()) {
       bool shouldIndent = (!e->opt.comments || elem.get_comment_key().empty());
+      // Keeps track of what is written on the current line before the element,
+      // for _mlString(). The line already holds "[" or the previous element.
+      LineInfo &line = e->elemLine;
+      line.isKnown = false;
 
       if (ep.isEmpty) {
         ep.isEmpty = false;
@@ -763,6 +872,8 @@ static void _writeVectorElemBegin(Encoder *e) {
           // of the parent vector. The inner comment probably expects "]" to come
           // after it and therefore needs one more level of indentation.
           *e->os << e->opt.indentBy;
+          _addToLine(&line, ep.commentAfter);
+          _addToLine(&line, e->opt.indentBy);
           shouldIndent = false;
         }
       } else {
@@ -772,18 +883,24 @@ static void _writeVectorElemBegin(Encoder *e) {
 
         if (e->opt.comments) {
           *e->os << ep.commentAfter;
+          _addToLine(&line, ep.commentAfter);
         }
       }
 
-      if (e->opt.comments && !elem.get_comment_before().empty()) {
+      const std::string commentBefore = (e->opt.comments ?
+        elem.get_comment_before() : std::string());
+      if (!commentBefore.empty()) {
         if (!e->opt.separator &&
-          elem.get_comment_before().find("\n") == std::string::npos)
+          commentBefore.find("\n") == std::string::npos)
         {
           _writeIndent(e, e->indent);
+          _setLineIndent(&line, e->indent);
         }
-        *e->os << elem.get_comment_before();
+        *e->os << commentBefore;
+        _addToLine(&line, commentBefore);
       } else if (shouldIndent) {
         _writeIndent(e, e->indent);
+        _setLineIndent(&line, e->indent);
       }
 
       ep.commentAfter = elem.get_comment_after();
@@ -812,7 +929,13 @@ static void _writeVectorElemBegin(Encoder *e) {
 static void _objElem(Encoder *e, const std::string& key, const Value& value, bool *pIsFirst,
   const std::string& commentAfterPrevObj)
 {
-  bool hasCommentBefore = (e->opt.comments && !value.get_comment_before().empty());
+  const std::string commentBefore = (e->opt.comments ?
+    value.get_comment_before() : std::string());
+  bool hasCommentBefore = !commentBefore.empty();
+  // Keeps track of what is written on the current line before the key, for
+  // _mlString(). The line already holds "{" or the previous element.
+  LineInfo &line = e->elemLine;
+  line.isKnown = false;
 
   if (*pIsFirst) {
     *pIsFirst = false;
@@ -820,15 +943,18 @@ static void _objElem(Encoder *e, const std::string& key, const Value& value, boo
 
     if (e->opt.comments && !commentAfterPrevObj.empty()) {
       *e->os << commentAfterPrevObj;
+      _addToLine(&line, commentAfterPrevObj);
       // This is the first element, so commentAfterPrevObj is the inner comment
       // of the parent map. The inner comment probably expects "}" to come
       // after it and therefore needs one more level of indentation, unless
       // this is the root object without braces.
       if (shouldIndent) {
         *e->os << e->opt.indentBy;
+        _addToLine(&line, e->opt.indentBy);
       }
     } else if (shouldIndent) {
       _writeIndent(e, e->indent);
+      _setLineIndent(&line, e->indent);
     }
   } else {
     if (e->opt.separator) {
@@ -836,16 +962,19 @@ static void _objElem(Encoder *e, const std::string& key, const Value& value, boo
     }
     if (e->opt.comments) {
       *e->os << commentAfterPrevObj;
+      _addToLine(&line, commentAfterPrevObj);
     }
     if (!hasCommentBefore || !e->opt.separator &&
-      value.get_comment_before().find("\n") == std::string::npos)
+      commentBefore.find("\n") == std::string::npos)
     {
       _writeIndent(e, e->indent);
+      _setLineIndent(&line, e->indent);
     }
   }
 
   if (hasCommentBefore) {
-    *e->os << value.get_comment_before();
+    *e->os << commentBefore;
+    _addToLine(&line, commentBefore);
   }
 
   _quoteName(e, key);
